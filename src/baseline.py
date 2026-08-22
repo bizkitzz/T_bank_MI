@@ -1,21 +1,22 @@
-# src/day1_baseline.py
+# src/baseline_v2_multi.py
 import json, os, re, torch
 import numpy as np, pandas as pd, matplotlib.pyplot as plt
 from functools import partial
 from transformer_lens import HookedTransformer
 from sae_lens import SAE
+import torch.nn.functional as F
 
 DEVICE = "cuda"
 HOOK = "blocks.7.hook_resid_pre"
-STRENGTHS = [0, 0.5, 1, 2, 4, 8, 16, 32]
 MAX_NEW = 64
+N_SAMPLES = 5
 RESULTS = "../results"
-MAX_ACTS_FILE = os.path.join(RESULTS, "max_acts.json")
+
+STRENGTHS = [0, 0.25, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 12, 16]
 
 CONCEPTS = {
-    "religion":   {"idx": 16873, "trait": "religious themes: God, church, prayer"},
-    "philosophy": {"idx": 20115, "trait": "philosophical or spiritual reflection"},
-    # хочешь третий концепт — подбери фичу через find_features.py и добавь строку сюда
+    "religion": {"idx": 16873, "trait": "religious themes: God, church, prayer"},
+    "philosophy": {"idx": 20115, "trait": "spiritual and existential themes: love, heaven, birth"},
 }
 
 PROMPTS = [
@@ -31,42 +32,15 @@ PROMPTS = [
     "The news spread quickly:", "Looking back, I realize that",
 ]
 
-def estimate_max_act(model, sae, idx, n_batches=20):
-    from datasets import load_dataset
-    from transformer_lens.utils import tokenize_and_concatenate
-    ds = load_dataset("NeelNanda/pile-10k", split="train")
-    tds = tokenize_and_concatenate(dataset=ds, tokenizer=model.tokenizer,
-                                   max_length=128, add_bos_token=True)
-    g = torch.Generator().manual_seed(0)   # ← сид: одинаковые батчи каждый запуск
-    loader = torch.utils.data.DataLoader(tds, batch_size=16, shuffle=True, generator=g)
-    mx = 0.0
-    for i, batch in enumerate(loader):
-        if i >= n_batches: break
-        with torch.no_grad():
-            _, cache = model.run_with_cache(batch["tokens"].to(DEVICE),
-                                            stop_at_layer=8, names_filter=[HOOK])
-        mx = max(mx, sae.encode(cache[HOOK])[..., idx].max().item())
-    return mx
-
-def get_max_acts(model, sae):
-    """max_act считается ОДИН раз и кэшируется: α одинаковы во всех прогонах."""
-    acts = {}
-    if os.path.exists(MAX_ACTS_FILE):
-        acts = json.load(open(MAX_ACTS_FILE, encoding="utf-8"))
-    missing = [c for c in CONCEPTS if c not in acts]
-    if missing:
-        for cname in missing:
-            acts[cname] = estimate_max_act(model, sae, CONCEPTS[cname]["idx"])
-            print(f"{cname}: max_act={acts[cname]:.2f}")
-        json.dump(acts, open(MAX_ACTS_FILE, "w", encoding="utf-8"))
-    return acts
 
 def steering_hook(act, hook, v, alpha):
     return act + alpha * v
 
+
 def distinct_n(ids, n):
-    grams = [tuple(ids[i:i+n]) for i in range(len(ids)-n+1)]
+    grams = [tuple(ids[i:i + n]) for i in range(len(ids) - n + 1)]
     return len(set(grams)) / len(grams) if grams else 0.0
+
 
 def judge_score(judge, tok, text, trait):
     msgs = [
@@ -87,55 +61,84 @@ if __name__ == '__main__':
     os.makedirs(RESULTS, exist_ok=True)
     model = HookedTransformer.from_pretrained("gpt2", device=DEVICE)
     sae = SAE.from_pretrained("gpt2-small-res-jb", HOOK, device=DEVICE)
-    max_acts = get_max_acts(model, sae)
+    max_acts = json.load(open(os.path.join(RESULTS, "max_acts.json"), encoding="utf-8"))
 
-    rows = []
+    all_rows = {cname: [] for cname in CONCEPTS}
+
     for cname, c in CONCEPTS.items():
         v = sae.W_dec[c["idx"]].to(DEVICE)
+        max_act = max_acts[cname]
         for s in STRENGTHS:
-            alpha = s * max_acts[cname]
+            alpha = s * max_act
             for i, p in enumerate(PROMPTS):
-                torch.manual_seed(i)
-                with model.hooks(fwd_hooks=[(HOOK, partial(steering_hook, v=v, alpha=alpha))]):
-                    text = model.generate(p, max_new_tokens=MAX_NEW, stop_at_eos=False,
-                                          temperature=0.7, top_p=0.9, verbose=False)
-                ids = model.to_tokens(text, prepend_bos=False)[0].tolist()
-                ppl = model(torch.tensor([ids], device=DEVICE), return_type="loss").exp().item()
-                rows.append(dict(concept=cname, strength=s, text=text,
-                                 dist1=distinct_n(ids,1), dist2=distinct_n(ids,2),
-                                 dist3=distinct_n(ids,3), ppl=ppl))
-    json.dump(rows, open(os.path.join(RESULTS, "generated.json"), "w", encoding="utf-8"),
-              ensure_ascii=False)
-    print("generated:", len(rows))
+                samples = []
+                for sample_idx in range(N_SAMPLES):
+                    seed = i + sample_idx * 1000
+                    torch.manual_seed(seed)
+                    with model.hooks(fwd_hooks=[(HOOK, partial(steering_hook, v=v, alpha=alpha))]):
+                        text = model.generate(p, max_new_tokens=MAX_NEW,
+                                              do_sample=True, temperature=0.7, top_p=0.9,
+                                              stop_at_eos=True, verbose=False)
 
+                    prompt_ids = model.to_tokens(p, prepend_bos=False)[0].tolist()
+                    full_ids = model.to_tokens(text, prepend_bos=False)[0].tolist()
+                    gen_ids = full_ids[len(prompt_ids):]
+
+                    fluency = 100 * (distinct_n(gen_ids, 1) + distinct_n(gen_ids, 2) + distinct_n(gen_ids, 3)) / 3
+                    samples.append(dict(text=text, fluency=fluency))
+
+                all_rows[cname].append(dict(concept=cname, strength=s, prompt=p,
+                                            samples=samples,
+                                            text=samples[0]["text"],
+                                            fluency=float(np.median([x["fluency"] for x in samples])),
+                                            fluency_std=float(np.std([x["fluency"] for x in samples]))))
+            print(f"  {cname}  s={s:4.1f}  done")
+
+    # Судья
     del model, sae
     torch.cuda.empty_cache()
     from transformers import AutoModelForCausalLM, AutoTokenizer
+
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
     judge = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct",
                                                  torch_dtype=torch.float16, device_map=DEVICE)
+    print("Judge loaded, scoring...")
+    for cname in CONCEPTS:
+        for r in all_rows[cname]:
+            js = [judge_score(judge, tok, s["text"], CONCEPTS[r["concept"]]["trait"]) for s in r["samples"]]
+            r["concept_score"] = float(np.median(js))
+            r["concept_score_std"] = float(np.std(js))
+        json.dump(all_rows[cname], open(os.path.join(RESULTS, f"baseline_{cname}_v2.json"), "w", encoding="utf-8"),
+                  ensure_ascii=False)
 
-    for r in rows:
-        r["concept_score"] = judge_score(judge, tok, r["text"], CONCEPTS[r["concept"]]["trait"])
-    json.dump(rows, open(os.path.join(RESULTS, "scored.json"), "w", encoding="utf-8"),
-              ensure_ascii=False)
+    # === ОТДЕЛЬНЫЕ ГРАФИКИ ДЛЯ КАЖДОГО КОНЦЕПТА ===
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
 
-    df = pd.DataFrame(rows)
-    df["fluency"] = 100 * df[["dist1","dist2","dist3"]].mean(axis=1)
-    agg = df.groupby(["concept","strength"]).agg(
-        fluency=("fluency","mean"), concept_score=("concept_score","mean")).reset_index()
+    for ax, (cname, c) in zip(axes, CONCEPTS.items()):
+        df = pd.DataFrame(all_rows[cname])
+        agg = df.groupby("strength").agg(
+            fluency=("fluency", "mean"),
+            concept_score=("concept_score", "mean"),
+            concept_std=("concept_score_std", "mean"),
+        ).reset_index().sort_values("strength")
 
-    plt.figure(figsize=(9,7))
-    for cname, g in agg.groupby("concept"):
-        g = g.sort_values("strength")
-        plt.plot(g.fluency, g.concept_score, marker="o", label=cname)
-        for _, r in g.iterrows():
-            plt.annotate(f"{r.strength:.0f}", (r.fluency, r.concept_score),
-                         textcoords="offset points", xytext=(0,8), fontsize=8)
-    plt.xlabel("Fluency →")
-    plt.ylabel("Concept Score →")
-    plt.title("Baseline steering (h + αv): Pareto front")
-    plt.legend()
-    plt.grid(alpha=.3)
-    plt.savefig(os.path.join(RESULTS, "pareto_baseline.png"), dpi=150, bbox_inches="tight")
-    print("saved pareto_baseline.png")
+        ax.plot(agg.fluency, agg.concept_score, "o-", color="#8E44AD",
+                lw=2.5, markersize=8, label="Baseline", zorder=3)
+        ax.fill_between(agg.fluency,
+                        agg.concept_score - agg.concept_std,
+                        agg.concept_score + agg.concept_std,
+                        color="#8E44AD", alpha=0.15)
+
+        ax.set_xlabel("Fluency Score →", fontsize=12)
+        ax.set_ylabel("Concept Score →", fontsize=12)
+        ax.set_title(f"Concept: {cname.capitalize()}", fontsize=13, fontweight="bold")
+        ax.legend(fontsize=10, loc="lower left")
+        ax.grid(alpha=0.2)
+        ax.set_xlim(0, 100)
+        ax.set_ylim(0, 105)
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(RESULTS, "baseline_both_concepts.png"), dpi=150, bbox_inches="tight")
+    print("Saved baseline_both_concepts.png")

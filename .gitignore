@@ -1,6 +1,22 @@
-﻿__pycache__/
-*.pyc
-.venv/
+﻿# Данные (большие бинарники)
 data/
 *.pt
+!checkpoints/denoiser_norm.pt
+!checkpoints/scaler.pt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.env
+
+# IDE
 .idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Логи
+*.log
