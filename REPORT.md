@@ -166,4 +166,3 @@ gде `h' = W_dec · W_enc · h` — проекция `h` на подпрост�
 - SAELens: https://github.com/decoderesearch/SAELens
 - TransformerLens: https://github.com/TransformerLensOrg/TransformerLens
 - GLP: *Learning a Generative Meta-Model of LLM Activations* (Luo et al.)
-- Денойзер на HuggingFace: `USERNAME/sae-steering-denoiser`
